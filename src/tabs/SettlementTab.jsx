@@ -2,6 +2,8 @@ import { useState, useEffect, Fragment } from 'react'
 import { LuCheck, LuHandCoins, LuCopy, LuClock, LuArrowRight } from 'react-icons/lu'
 import { supabase } from '../lib/supabase'
 import { useApp } from '../contexts/AppContext'
+import { hasUnverifiedExpenseRate, storedExpenseRate } from '../lib/exchangeRates'
+import useRoomDisplayRate from '../lib/useRoomDisplayRate'
 import Avatar from '../components/Avatar'
 import SettlePaymentModal from '../components/SettlePaymentModal'
 import waripayLoading from '../assets/waripay_loading.png'
@@ -54,29 +56,14 @@ export default function SettlementTab({ roomId, members, roomCurrency = 'TWD' })
   const [month, setMonth] = useState(currentMonth)
   const [settlingCard, setSettlingCard] = useState(null)
   const [copiedId, setCopiedId] = useState(null)
-  const [displayRate, setDisplayRate] = useState(1)
+  const { rate: displayRate, failed: rateFailed, retry: retryRate } = useRoomDisplayRate(roomCurrency)
 
   const symbol = CURRENCY_SYMBOLS[roomCurrency] || roomCurrency || 'NT$'
   const toDisplay = (twdAmount) => twdAmount * displayRate
   const formatDisplayAmount = (twdAmount) => Math.round(toDisplay(twdAmount)).toLocaleString(language)
   const formatRawAmount = (amount) => Math.round(amount).toLocaleString(language)
 
-  useEffect(() => {
-    const fetchDisplayRate = async () => {
-      if (!roomCurrency || roomCurrency === 'TWD') {
-        setDisplayRate(1)
-        return
-      }
-      try {
-        const res = await fetch('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/twd.json')
-        const data = await res.json()
-        setDisplayRate(data.twd?.[roomCurrency.toLowerCase()] || 1)
-      } catch {
-        setDisplayRate(1)
-      }
-    }
-    fetchDisplayRate()
-  }, [roomCurrency])
+
 
   const copyReminder = (member) => {
     const [year, m] = month.split('-')
@@ -110,7 +97,7 @@ export default function SettlementTab({ roomId, members, roomCurrency = 'TWD' })
         .filter(expense => expense.expense_date >= start && expense.expense_date <= end)
     } else {
       const [{ data: expensesData }, { data: payments }] = await Promise.all([
-        supabase.from('expenses').select('id, paid_by, amount, exchange_rate, created_at, expense_payers(user_id, amount_paid)').eq('room_id', roomId).gte('expense_date', start).lte('expense_date', end),
+        supabase.from('expenses').select('id, paid_by, amount, currency, exchange_rate, created_at, expense_payers(user_id, amount_paid)').eq('room_id', roomId).gte('expense_date', start).lte('expense_date', end),
         supabase.from('settlement_payments').select('*').eq('room_id', roomId).eq('month', month),
       ])
       expenses = expensesData || []
@@ -126,16 +113,24 @@ export default function SettlementTab({ roomId, members, roomCurrency = 'TWD' })
       splits = data || []
     }
 
+    if (expenses.some(hasUnverifiedExpenseRate)) {
+      setRawData({ expenses, splits, expRateMap: {} })
+      setPayments(paymentsData || [])
+      setBalances([])
+      setLoading(false)
+      return
+    }
+
     const expRateMap = {}
-    expenses?.forEach(e => { expRateMap[e.id] = parseFloat(e.exchange_rate || 1) })
+    expenses?.forEach(e => { expRateMap[e.id] = storedExpenseRate(e) })
 
     const paid = Object.fromEntries(members.map(mb => [mb.id, 0]))
     const owed = Object.fromEntries(members.map(mb => [mb.id, 0]))
 
-    expenses?.forEach(e => addPaidAmount(paid, e, parseFloat(e.exchange_rate || 1)))
+    expenses?.forEach(e => addPaidAmount(paid, e, storedExpenseRate(e)))
 
     splits.forEach(s => {
-      const twdAmt = parseFloat(s.split_amount) * (expRateMap[s.expense_id] || 1)
+      const twdAmt = parseFloat(s.split_amount) * expRateMap[s.expense_id]
       if (owed[s.user_id] !== undefined) owed[s.user_id] += twdAmt
     })
 
@@ -173,22 +168,24 @@ export default function SettlementTab({ roomId, members, roomCurrency = 'TWD' })
       if (!newExpIds.has(e.id)) return
       if (e.expense_payers?.length > 0) {
         e.expense_payers.forEach(payer => {
-          if (payer.user_id === memberId) newPaid += parseFloat(payer.amount_paid || 0) * (rawData.expRateMap[e.id] || 1)
+          if (payer.user_id === memberId) newPaid += parseFloat(payer.amount_paid || 0) * rawData.expRateMap[e.id]
         })
       } else {
-        const twdAmt = parseFloat(e.amount) * (rawData.expRateMap[e.id] || 1)
+        const twdAmt = parseFloat(e.amount) * rawData.expRateMap[e.id]
         if (e.paid_by === memberId) newPaid += twdAmt
       }
     })
     rawData.splits.forEach(s => {
       if (!newExpIds.has(s.expense_id)) return
-      const twdAmt = parseFloat(s.split_amount) * (rawData.expRateMap[s.expense_id] || 1)
+      const twdAmt = parseFloat(s.split_amount) * rawData.expRateMap[s.expense_id]
       if (s.user_id === memberId) newOwed += twdAmt
     })
 
     return newPaid - newOwed
   }
 
+  const hasUnverifiedRates = rawData.expenses.some(hasUnverifiedExpenseRate)
+  const totalsReady = displayRate !== null && !hasUnverifiedRates
   const roomTotal = balances.reduce((s, b) => s + b.paid, 0)
   const myBalance = balances.find(b => b.id === user.id)
   const getOutstandingBalance = (balance) => {
@@ -212,9 +209,9 @@ export default function SettlementTab({ roomId, members, roomCurrency = 'TWD' })
         </div>
         <div className="text-center">
           <p className="text-brand-mid text-xs uppercase tracking-widest">{t('settlement.monthlyTotal', { currency: t(`expenses.currency${roomCurrency}`) || roomCurrency })}</p>
-          <p className="text-4xl font-bold text-brand-deep mt-1">{symbol} {formatDisplayAmount(roomTotal)}</p>
+          <p className="text-4xl font-bold text-brand-deep mt-1">{totalsReady ? `${symbol} ${formatDisplayAmount(roomTotal)}` : '—'}</p>
         </div>
-        {myBalance && Math.abs(myOutstanding) >= 1 && (
+        {totalsReady && myBalance && Math.abs(myOutstanding) >= 1 && (
           <div className={`mt-4 p-3 rounded-2xl text-sm text-center font-medium ${
             myOutstanding > 0
               ? 'bg-brand-lime text-brand-deep'
@@ -225,11 +222,18 @@ export default function SettlementTab({ roomId, members, roomCurrency = 'TWD' })
               : t('settlement.myDebt', { symbol, amount: formatDisplayAmount(Math.abs(myOutstanding)) })}
           </div>
         )}
+        {displayRate === null && (
+          <p className="mt-3 text-sm text-brand-mid">
+            {rateFailed ? t('addExpense.rateDisplayUnavailable') : t('addExpense.fetching')}{' '}
+            {rateFailed && <button onClick={retryRate} className="font-semibold underline">{t('addExpense.rateRetry')}</button>}
+          </p>
+        )}
+        {hasUnverifiedRates && <p className="mt-3 text-sm text-red-500">{t('addExpense.rateReviewTotals')}</p>}
       </div>
 
       {loading ? (
         <div className="flex justify-center py-16"><img src={waripayLoading} alt="loading" className="w-20 h-20 animate-bounce" /></div>
-      ) : (
+      ) : !totalsReady ? null : (
         <>
         {(() => {
           const effectiveEntries = balances.map(b => {
@@ -405,7 +409,7 @@ export default function SettlementTab({ roomId, members, roomCurrency = 'TWD' })
         </>
       )}
 
-      {settlingCard && (
+      {totalsReady && settlingCard && (
         <SettlePaymentModal
           amount={Math.abs(toDisplay(settlingCard.balance))}
           roomId={roomId}

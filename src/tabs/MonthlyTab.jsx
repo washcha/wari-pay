@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react'
 import { LuHouse, LuUser } from 'react-icons/lu'
 import { supabase } from '../lib/supabase'
 import { useApp } from '../contexts/AppContext'
+import { hasUnverifiedExpenseRate, storedExpenseRate } from '../lib/exchangeRates'
+import useRoomDisplayRate from '../lib/useRoomDisplayRate'
 import waripayLoading from '../assets/waripay_loading.png'
 import waripayNoExpense from '../assets/waripay-noexpense.png'
 
@@ -35,25 +37,10 @@ export default function MonthlyTab({ roomId, members, roomCurrency = 'TWD' }) {
   const [loading, setLoading] = useState(true)
   const [month, setMonth] = useState(currentMonth)
   const [view, setView] = useState('room')
-  const [displayRate, setDisplayRate] = useState(1)
+  const { rate: displayRate, failed: rateFailed, retry: retryRate } = useRoomDisplayRate(roomCurrency)
 
   useEffect(() => { fetchReport() }, [roomId, month])
-  useEffect(() => {
-    const fetchDisplayRate = async () => {
-      if (!roomCurrency || roomCurrency === 'TWD') {
-        setDisplayRate(1)
-        return
-      }
-      try {
-        const res = await fetch('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/twd.json')
-        const data = await res.json()
-        setDisplayRate(data.twd?.[roomCurrency.toLowerCase()] || 1)
-      } catch {
-        setDisplayRate(1)
-      }
-    }
-    fetchDisplayRate()
-  }, [roomCurrency])
+
 
   const fetchReport = async () => {
     setLoading(true)
@@ -64,7 +51,7 @@ export default function MonthlyTab({ roomId, members, roomCurrency = 'TWD' }) {
 
     const { data: expenses } = await supabase
       .from('expenses')
-      .select('id, amount, category, exchange_rate, expense_splits(user_id, split_amount)')
+      .select('id, amount, category, currency, exchange_rate, expense_splits(user_id, split_amount)')
       .eq('room_id', roomId)
       .gte('expense_date', start)
       .lte('expense_date', end)
@@ -76,7 +63,7 @@ export default function MonthlyTab({ roomId, members, roomCurrency = 'TWD' }) {
     let myShare = 0
 
     expenses.forEach(e => {
-      const rate = parseFloat(e.exchange_rate || 1)
+      const rate = storedExpenseRate(e)
       const amt = parseFloat(e.amount) * rate
       const cat = e.category || 'other'
       catMap[cat] = (catMap[cat] || 0) + amt
@@ -100,10 +87,12 @@ export default function MonthlyTab({ roomId, members, roomCurrency = 'TWD' }) {
       .filter(e => (e.category || 'other') === catKey)
       .reduce((s, e) => {
         const mine = e.expense_splits?.find(sp => sp.user_id === user.id)
-        return s + (mine ? parseFloat(mine.split_amount) * parseFloat(e.exchange_rate || 1) : 0)
+        return s + (mine ? parseFloat(mine.split_amount) * storedExpenseRate(e) : 0)
       }, 0)
 
   const symbol = sym(roomCurrency)
+  const hasUnverifiedRates = (report.raw || []).some(hasUnverifiedExpenseRate)
+  const totalsReady = displayRate !== null && !hasUnverifiedRates
   const displayTotal = report.total * displayRate
   const displayMyShare = report.myShare * displayRate
   const formatAmount = (amount) => Math.round(amount * displayRate).toLocaleString(language)
@@ -142,11 +131,11 @@ export default function MonthlyTab({ roomId, members, roomCurrency = 'TWD' }) {
         <div className="grid grid-cols-3 gap-2">
           <div className="bg-brand-mint rounded-2xl p-3 text-center">
             <p className="text-xs text-brand-mid">{t('monthly.roomTotal')}</p>
-            <p className="font-bold text-brand-deep text-base mt-0.5">{symbol} {Math.round(displayTotal).toLocaleString(language)}</p>
+            <p className="font-bold text-brand-deep text-base mt-0.5">{totalsReady ? `${symbol} ${Math.round(displayTotal).toLocaleString(language)}` : '—'}</p>
           </div>
           <div className="bg-brand-lime rounded-2xl p-3 text-center">
             <p className="text-xs text-brand-deep/70">{t('monthly.myShare')}</p>
-            <p className="font-bold text-brand-deep text-base mt-0.5">{symbol} {Math.round(displayMyShare).toLocaleString(language)}</p>
+            <p className="font-bold text-brand-deep text-base mt-0.5">{totalsReady ? `${symbol} ${Math.round(displayMyShare).toLocaleString(language)}` : '—'}</p>
           </div>
           <div className="bg-brand-cream border border-brand-mint rounded-2xl p-3 text-center">
             <p className="text-xs text-brand-mid">{t('monthly.count', { count: report.count })}</p>
@@ -155,11 +144,18 @@ export default function MonthlyTab({ roomId, members, roomCurrency = 'TWD' }) {
             </p>
           </div>
         </div>
+        {displayRate === null && (
+          <p className="mt-3 text-xs text-brand-mid">
+            {rateFailed ? t('addExpense.rateDisplayUnavailable') : t('addExpense.fetching')}{' '}
+            {rateFailed && <button onClick={retryRate} className="font-semibold underline">{t('addExpense.rateRetry')}</button>}
+          </p>
+        )}
+        {hasUnverifiedRates && <p className="mt-3 text-xs text-red-500">{t('addExpense.rateReviewTotals')}</p>}
       </div>
 
       {loading ? (
         <div className="flex justify-center py-16"><img src={waripayLoading} alt="loading" className="w-20 h-20 animate-bounce" /></div>
-      ) : report.byCategory.length === 0 ? (
+      ) : !totalsReady ? null : report.byCategory.length === 0 ? (
         <div className="text-center py-16">
           <img src={waripayNoExpense} alt={t('monthly.empty')} className="w-28 h-28 mx-auto mb-4" />
           <p className="text-brand-deep">{t('monthly.empty')}</p>
@@ -205,7 +201,7 @@ export default function MonthlyTab({ roomId, members, roomCurrency = 'TWD' }) {
         </div>
       )}
 
-      {!loading && report.byCategory.length > 0 && (
+      {!loading && totalsReady && report.byCategory.length > 0 && (
         <div className="bg-white rounded-3xl p-5 shadow-card">
           <h4 className="font-semibold text-brand-deep mb-3">{t('monthly.ranking')}</h4>
           <div className="space-y-2.5">
