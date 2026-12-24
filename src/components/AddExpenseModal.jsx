@@ -3,6 +3,8 @@ import { track } from '../lib/analytics'
 import { LuX, LuCheck, LuPencilLine, LuChevronDown, LuSlidersHorizontal, LuPlus } from 'react-icons/lu'
 import { hasAuthToken, supabase } from '../lib/supabase'
 import { computeSplits } from '../lib/splitCalc'
+import { getDisplayRate, isValidExpenseRate, toExpenseRate } from '../lib/exchangeRates'
+import useRoomDisplayRate from '../lib/useRoomDisplayRate'
 import { useApp } from '../contexts/AppContext'
 import { sendExpenseMessage } from '../lib/liff'
 import Avatar from './Avatar'
@@ -80,12 +82,16 @@ const buildInitialPayerRows = (members, expense, userId) => {
 export default function AddExpenseModal({ roomId, members, onClose, onAdded, expense = null, defaultCurrency = 'TWD', roomCurrency = 'TWD' }) {
   const { user, t, language } = useApp()
   const isEdit = !!expense
+  const initialCurrency = expense?.currency || defaultCurrency
+  const initialRate = initialCurrency === 'TWD' ? '1'
+    : isEdit && isValidExpenseRate(initialCurrency, expense?.exchange_rate)
+      ? String(expense.exchange_rate) : ''
   const [form, setForm] = useState({
     title: expense?.title || '',
     amount: expense?.amount ? String(expense.amount) : '',
     category: expense?.category || 'other',
-    currency: expense?.currency || defaultCurrency,
-    exchangeRate: expense?.exchange_rate ? String(expense.exchange_rate) : '1',
+    currency: initialCurrency,
+    exchangeRate: initialRate,
     paidBy: expense?.paid_by || user.id,
     paymentMode: hasMultiplePayers(expense) ? 'multiple' : 'single',
     payerRows: buildInitialPayerRows(members, expense, user.id),
@@ -97,19 +103,21 @@ export default function AddExpenseModal({ roomId, members, onClose, onAdded, exp
     date: expense?.expense_date || new Date().toISOString().split('T')[0],
   })
   const [loading, setLoading] = useState(false)
-  const [rateFetching, setRateFetching] = useState(false)
+  const [rateFetching, setRateFetching] = useState(!isEdit && initialCurrency !== 'TWD')
+  const [rateAttempt, setRateAttempt] = useState(0)
+  const [rateSource, setRateSource] = useState(isEdit && initialRate ? 'saved' : null)
   const [error, setError] = useState(null)
-  const [liveRate, setLiveRate] = useState(
-    expense?.exchange_rate ? String(expense.exchange_rate) : '1'
-  )
+  const [liveRate, setLiveRate] = useState(initialRate)
   const [rateEditing, setRateEditing] = useState(false)
-  const [roomDisplayRate, setRoomDisplayRate] = useState(1)
+  const { rate: roomDisplayRate, failed: roomRateFailed, retry: retryRoomRate } = useRoomDisplayRate(roomCurrency)
 
   const selectedCurrency = CURRENCIES.find(c => c.code === form.currency) || CURRENCIES[0]
   const roomSymbol = sym(roomCurrency)
   const roomLabel = t(`expenses.currency${roomCurrency}`) || roomCurrency
   const parsedAmount = parseFloat(form.amount || 0)
-  const parsedRate = parseFloat(form.exchangeRate || 1)
+  const rateValid = isValidExpenseRate(form.currency, form.exchangeRate)
+  const parsedRate = form.currency === 'TWD' ? 1 : rateValid ? Number(form.exchangeRate) : NaN
+  const conversionReady = !rateFetching && rateValid && roomDisplayRate !== null
   const twdEquiv = parsedAmount * parsedRate
   const roomEquiv = twdEquiv * roomDisplayRate
   const perPerson = form.splitAmong.length > 0
@@ -141,43 +149,39 @@ export default function AddExpenseModal({ roomId, members, onClose, onAdded, exp
     || (form.splitAmong.length > 0 && parsedAmount > 0 && Math.abs(splitDiff) < 0.01)
   const hasEmptySplitSlot = splitCalc.hasEmptySlot
 
+  // Fetch on initial creation (including a foreign-currency room) and on
+  // every explicit currency change/retry. Existing saved rates stay unchanged
+  // until the user chooses to refresh or edit them.
   useEffect(() => {
-    const fetchRoomDisplayRate = async () => {
-      if (!roomCurrency || roomCurrency === 'TWD') {
-        setRoomDisplayRate(1)
-        return
-      }
-      try {
-        const res = await fetch('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/twd.json')
-        const data = await res.json()
-        setRoomDisplayRate(data.twd?.[roomCurrency.toLowerCase()] || 1)
-      } catch {
-        setRoomDisplayRate(1)
-      }
-    }
-    fetchRoomDisplayRate()
-  }, [roomCurrency])
-
-  const fetchRate = async (currency) => {
-    if (currency === 'TWD') {
-      setForm(f => ({ ...f, exchangeRate: '1' }))
-      return
-    }
+    const currency = form.currency
+    if (currency === 'TWD' || (isEdit && rateAttempt === 0)) return
+    let active = true
     setRateFetching(true)
-    try {
-      // fawazahmed0 currency API via jsDelivr CDN — free, no key needed
-      const res = await fetch('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/twd.json')
-      const data = await res.json()
-      const twdPerUnit = data.twd?.[currency.toLowerCase()]
-      // data.twd.jpy = how many JPY per 1 TWD → invert to get TWD per 1 JPY
-      if (twdPerUnit) {
-        const rate = (1 / twdPerUnit).toFixed(4)
-        setLiveRate(rate)
-        setForm(f => ({ ...f, exchangeRate: rate }))
-        setRateEditing(false)
-      }
-    } catch {}
-    setRateFetching(false)
+    getDisplayRate(currency).then(displayRate => {
+      if (!active) return
+      const rate = toExpenseRate(displayRate)
+      if (!isValidExpenseRate(currency, rate)) throw new Error('Invalid expense rate')
+      setLiveRate(rate)
+      setForm(f => f.currency === currency ? { ...f, exchangeRate: rate } : f)
+      setRateSource('daily')
+      setRateEditing(false)
+    }).catch(() => {
+      if (!active) return
+      setRateSource(null)
+    }).finally(() => {
+      if (active) setRateFetching(false)
+    })
+    return () => { active = false }
+  }, [form.currency, rateAttempt, isEdit])
+
+  const requestRate = (currency) => {
+    const rate = currency === 'TWD' ? '1' : ''
+    setForm(f => ({ ...f, currency, exchangeRate: rate }))
+    setLiveRate(rate)
+    setRateSource(null)
+    setRateEditing(false)
+    setRateFetching(currency !== 'TWD')
+    setRateAttempt(attempt => attempt + 1)
   }
 
   // Toggle: don't erase stored amounts; keep auto flags so re-check restores behavior.
@@ -250,6 +254,7 @@ export default function AddExpenseModal({ roomId, members, onClose, onAdded, exp
   const handleSubmit = async () => {
     if (!form.title.trim()) { setError(t('addExpense.missingTitle')); return }
     if (!form.amount || parseFloat(form.amount) <= 0) { setError(t('addExpense.invalidAmount')); return }
+    if (rateFetching || !rateValid) { setError(t('addExpense.rateRequired')); return }
     if (form.splitAmong.length === 0) { setError(t('addExpense.missingSplit')); return }
     if (form.paymentMode === 'multiple' && Math.abs(payerDiff) >= 0.01) {
       setError(t('addExpense.multiPayerTotalMismatch', { symbol: selectedCurrency.symbol, amount: fmt(Math.abs(payerDiff)) }))
@@ -305,7 +310,7 @@ export default function AddExpenseModal({ roomId, members, onClose, onAdded, exp
       title: form.title.trim(),
       category: form.category,
       currency: form.currency,
-      exchange_rate: form.currency === 'TWD' ? 1 : parseFloat(form.exchangeRate) || 1,
+      exchange_rate: parsedRate,
       note: form.note.trim() || null,
       expense_date: form.date,
     }
@@ -435,11 +440,7 @@ export default function AddExpenseModal({ roomId, members, onClose, onAdded, exp
               <div className="relative">
                 <select
                   value={form.currency}
-                  onChange={e => {
-                    const nextCurrency = e.target.value
-                    setForm(f => ({ ...f, currency: nextCurrency }))
-                    if (!isEdit || nextCurrency !== form.currency) fetchRate(nextCurrency)
-                  }}
+                  onChange={e => requestRate(e.target.value)}
                   className="w-full h-full appearance-none border border-brand-mint rounded-2xl pl-4 pr-10 py-2 bg-white text-brand-deep text-sm font-bold outline-none focus:border-brand-deep"
                 >
                   {CURRENCIES.map(c => (
@@ -463,7 +464,9 @@ export default function AddExpenseModal({ roomId, members, onClose, onAdded, exp
                 {t('addExpense.exchangeRate', { currency: form.currency })}
                 {rateFetching
                   ? <span className="normal-case font-normal text-brand-mid/50">{t('addExpense.fetching')}</span>
-                  : <span className="normal-case font-normal text-brand-mid/40">{t('addExpense.dailyUpdated')}</span>
+                  : rateSource === 'daily' && rateValid
+                    ? <span className="normal-case font-normal text-brand-mid/40">{t('addExpense.dailyUpdated')}</span>
+                    : null
                 }
               </label>
               {rateEditing ? (
@@ -473,25 +476,44 @@ export default function AddExpenseModal({ roomId, members, onClose, onAdded, exp
                   placeholder="0.00"
                   autoFocus
                   value={form.exchangeRate}
-                  onChange={e => setForm(f => ({ ...f, exchangeRate: e.target.value.replace(/[^0-9.]/g, '') }))}
+                  onChange={e => {
+                    setForm(f => ({ ...f, exchangeRate: e.target.value.replace(/[^0-9.]/g, '') }))
+                    setRateSource('manual')
+                  }}
                   onBlur={e => {
-                    if (!e.target.value || parseFloat(e.target.value) === 0) setForm(f => ({ ...f, exchangeRate: liveRate }))
+                    if (!isValidExpenseRate(form.currency, e.target.value)) setForm(f => ({ ...f, exchangeRate: liveRate }))
                     setRateEditing(false)
                   }}
                   className="w-full border border-brand-deep rounded-2xl px-4 py-3 text-base text-brand-deep focus:outline-none"
                 />
               ) : (
                 <div className="flex items-center justify-between border border-brand-mint rounded-2xl px-4 py-3">
-                  <span className="text-base text-brand-deep">{form.exchangeRate}</span>
-                  <button onClick={() => setRateEditing(true)} className="text-brand-mid/50 hover:text-brand-deep transition">
+                  <span className="text-base text-brand-deep">{rateValid ? form.exchangeRate : '—'}</span>
+                  <button disabled={rateFetching} onClick={() => setRateEditing(true)} aria-label={t('addExpense.rateManual')} className="text-brand-mid/50 hover:text-brand-deep transition disabled:opacity-30">
                     <LuPencilLine className="w-4 h-4" />
                   </button>
                 </div>
               )}
+              {!rateFetching && !rateValid && (
+                <p className="mt-2 text-sm text-red-500">
+                  {isEdit && rateAttempt === 0 ? t('addExpense.rateReview') : t('addExpense.rateUnavailable')}
+                </p>
+              )}
+              {!rateFetching && (!rateValid || isEdit) && (
+                <button type="button" onClick={() => requestRate(form.currency)} className="mt-2 text-xs font-semibold text-brand-deep underline">
+                  {t('addExpense.rateRefresh')}
+                </button>
+              )}
             </div>
           )}
 
-          {parsedAmount > 0 && form.currency !== roomCurrency && (
+          {parsedAmount > 0 && form.currency !== roomCurrency && roomRateFailed && (
+            <p className="mb-4 text-sm text-red-500">
+              {t('addExpense.rateDisplayUnavailable')}{' '}
+              <button type="button" onClick={retryRoomRate} className="underline">{t('addExpense.rateRetry')}</button>
+            </p>
+          )}
+          {parsedAmount > 0 && form.currency !== roomCurrency && conversionReady && (
             <div className="mb-4 rounded-2xl bg-brand-cream/80 px-4 py-3 text-sm leading-relaxed text-brand-mid">
               <p>
                 {t('addExpense.conversionEstimate')}
@@ -795,7 +817,7 @@ export default function AddExpenseModal({ roomId, members, onClose, onAdded, exp
 
           <button
             onClick={handleSubmit}
-            disabled={loading || !isCustomSplitValid}
+            disabled={loading || rateFetching || !rateValid || !isCustomSplitValid}
             className="w-full bg-brand-lime text-brand-deep font-bold py-4 rounded-2xl text-lg hover:brightness-95 transition disabled:opacity-60 flex items-center justify-center gap-2"
           >
             {loading ? t('addExpense.saving') : <><LuCheck className="w-5 h-5" /> {isEdit ? t('addExpense.saveEdit') : t('addExpense.submit')}</>}

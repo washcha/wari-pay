@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react'
 import { LuEllipsisVertical, LuPencil, LuTrash2, LuPlus, LuCheck } from 'react-icons/lu'
 import { supabase } from '../lib/supabase'
 import { useApp } from '../contexts/AppContext'
+import { hasUnverifiedExpenseRate, storedExpenseRate } from '../lib/exchangeRates'
+import useRoomDisplayRate from '../lib/useRoomDisplayRate'
 import AddExpenseModal from '../components/AddExpenseModal'
 import waripayLoading from '../assets/waripay_loading.png'
 import waripayNoExpense from '../assets/waripay-noexpense.png'
@@ -54,26 +56,11 @@ export default function ExpensesTab({ roomId, members, activeMembers = members, 
   const [editExpense, setEditExpense] = useState(null)
   const [activeMenu, setActiveMenu] = useState(null)
   const [month, setMonth] = useState(currentMonth)
-  const [displayRate, setDisplayRate] = useState(1)
+  const { rate: displayRate, failed: rateFailed, retry: retryRate } = useRoomDisplayRate(roomCurrency)
   const [settledAt, setSettledAt] = useState(null)
 
   useEffect(() => { fetchExpenses() }, [roomId, month])
-  useEffect(() => {
-    const fetchDisplayRate = async () => {
-      if (!roomCurrency || roomCurrency === 'TWD') {
-        setDisplayRate(1)
-        return
-      }
-      try {
-        const res = await fetch('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/twd.json')
-        const data = await res.json()
-        setDisplayRate(data.twd?.[roomCurrency.toLowerCase()] || 1)
-      } catch {
-        setDisplayRate(1)
-      }
-    }
-    fetchDisplayRate()
-  }, [roomCurrency])
+
 
   const fetchExpenses = async () => {
     setLoading(true)
@@ -137,10 +124,12 @@ export default function ExpensesTab({ roomId, members, activeMembers = members, 
   }
 
   // All totals in TWD equivalent
-  const total = expenses.reduce((s, e) => s + parseFloat(e.amount) * parseFloat(e.exchange_rate || 1), 0)
+  const total = expenses.reduce((s, e) => s + parseFloat(e.amount) * storedExpenseRate(e), 0)
   const myPaid = expenses
-    .reduce((s, e) => s + getExpensePaidBy(e, user.id) * parseFloat(e.exchange_rate || 1), 0)
+    .reduce((s, e) => s + getExpensePaidBy(e, user.id) * storedExpenseRate(e), 0)
   const roomSymbol = sym(roomCurrency)
+  const hasUnverifiedRates = expenses.some(hasUnverifiedExpenseRate)
+  const totalsReady = displayRate !== null && !hasUnverifiedRates
   const displayTotal = total * displayRate
   const displayMyPaid = myPaid * displayRate
   const fmt = (amount) => Number(amount).toLocaleString(language)
@@ -176,10 +165,17 @@ export default function ExpensesTab({ roomId, members, activeMembers = members, 
           />
           <div className="text-right">
             <p className="text-xs text-brand-mid/60">{t('expenses.monthlyTotal', { currency: t(`expenses.currency${roomCurrency}`) || roomCurrency })}</p>
-            <p className="font-bold text-brand-deep text-[28px] leading-tight">{roomSymbol} {fmtRounded(displayTotal)}</p>
-            <p className="text-xs text-brand-mid/60">{t('expenses.myPaid', { symbol: roomSymbol, amount: fmtRounded(displayMyPaid) })}</p>
+            <p className="font-bold text-brand-deep text-[28px] leading-tight">{totalsReady ? `${roomSymbol} ${fmtRounded(displayTotal)}` : '—'}</p>
+            <p className="text-xs text-brand-mid/60">{t('expenses.myPaid', { symbol: roomSymbol, amount: totalsReady ? fmtRounded(displayMyPaid) : '—' })}</p>
           </div>
         </div>
+        {displayRate === null && (
+          <p className="mt-2 text-xs text-brand-mid">
+            {rateFailed ? t('addExpense.rateDisplayUnavailable') : t('addExpense.fetching')}{' '}
+            {rateFailed && <button onClick={retryRate} className="font-semibold underline">{t('addExpense.rateRetry')}</button>}
+          </p>
+        )}
+        {hasUnverifiedRates && <p className="mt-2 text-xs text-red-500">{t('addExpense.rateReviewTotals')}</p>}
       </div>
 
       <div className="p-4 space-y-3">
@@ -231,7 +227,9 @@ export default function ExpensesTab({ roomId, members, activeMembers = members, 
                   const paidByMe = myPaidAmount > 0
                   const myShare = expense.expense_splits?.find(s => s.user_id === user.id)
                   const currency = sym(expense.currency)
-                  const rate = parseFloat(expense.exchange_rate || 1)
+                  const rate = storedExpenseRate(expense)
+                  const rateNeedsReview = hasUnverifiedExpenseRate(expense)
+                  const canConvert = displayRate !== null && !rateNeedsReview
                   const isDifferentFromRoom = expense.currency && expense.currency !== roomCurrency
                   const twdEquiv = parseFloat(expense.amount) * rate
                   const roomEquiv = twdEquiv * displayRate
@@ -252,7 +250,7 @@ export default function ExpensesTab({ roomId, members, activeMembers = members, 
                                 <p className={`font-bold text-lg leading-tight ${paidByMe ? 'text-brand-deep' : 'text-brand-mid'}`}>
                                   {currency} {fmt(parseFloat(expense.amount))}
                                 </p>
-                                {isDifferentFromRoom && (
+                                {isDifferentFromRoom && canConvert && (
                                   <p className="text-xs text-brand-mid/60">≈ {roomSymbol} {fmtRounded(roomEquiv)}</p>
                                 )}
                               </div>
@@ -265,6 +263,7 @@ export default function ExpensesTab({ roomId, members, activeMembers = members, 
                             </div>
                           </div>
 
+                          {rateNeedsReview && <p className="mt-1 text-xs text-red-500">{t('addExpense.rateReview')}</p>}
                           <div className="flex items-center gap-2 mt-1 flex-wrap">
                             <span className="text-xs text-brand-deep bg-brand-mint px-2 py-0.5 rounded-full">{t(cat.labelKey)}</span>
                             <span className={`text-xs flex items-center gap-1 ${paidByMe ? 'text-brand-deep font-medium' : 'text-brand-mid/70'}`}>
@@ -278,7 +277,7 @@ export default function ExpensesTab({ roomId, members, activeMembers = members, 
                           {myShare && (
                             <p className="text-xs text-brand-deep mt-1.5 font-medium">
                               {t('expenses.myShare', { currency, amount: fmt(parseFloat(myShare.split_amount)) })}
-                              {isDifferentFromRoom && (
+                              {isDifferentFromRoom && canConvert && (
                                 <span className="text-brand-mid/60 font-normal ml-1">
                                   ≈ {roomSymbol} {fmtRounded(parseFloat(myShare.split_amount) * rate * displayRate)}
                                 </span>
